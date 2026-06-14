@@ -53,6 +53,10 @@ namespace SimpleWeb {
   template <class socket_type>
   class SocketServerBase {
   public:
+    // Forward declaration so Connection can grant friendship to the centralized session manager,
+    // which needs access to Connection's private liveness fields.
+    class SessionManager;
+
     class Message : public std::istream {
       friend class SocketServerBase<socket_type>;
 
@@ -102,6 +106,7 @@ namespace SimpleWeb {
     class Connection : public std::enable_shared_from_this<Connection> {
       friend class SocketServerBase<socket_type>;
       friend class SocketServer<socket_type>;
+      friend class SessionManager;
 
     public:
       Connection(std::unique_ptr<socket_type> &&socket) noexcept : socket(std::move(socket)), timeout_idle(0), strand(this->socket->get_io_service()), closed(false) {}
@@ -127,6 +132,20 @@ namespace SimpleWeb {
         return remote_endpoint.port();
       }
 
+      /// Seconds since the last inbound frame on this connection (steady clock). 0 if no activity yet.
+      long idle_seconds() const noexcept {
+        auto ns = last_activity_ns.load(std::memory_order_relaxed);
+        if(ns == 0)
+          return 0;
+        auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        return static_cast<long>((now - ns) / 1000000000LL);
+      }
+
+      /// False once the connection has been closed or flagged dead by missed heartbeats.
+      bool is_alive() const noexcept {
+        return !closed.load() && unanswered_pings.load() == 0;
+      }
+
     private:
       template <typename... Args>
       Connection(std::shared_ptr<ScopeRunner> handler_runner, long timeout_idle, Args &&... args) noexcept
@@ -143,6 +162,19 @@ namespace SimpleWeb {
       long timeout_idle;
       std::unique_ptr<asio::steady_timer> timer;
       std::mutex timer_mutex;
+
+      // Liveness / heartbeat tracking (phase 1). Inert unless heartbeat is enabled in Config.
+      std::atomic<long long> last_activity_ns{0};
+      std::atomic<bool> awaiting_pong{false};
+      std::atomic<std::size_t> unanswered_pings{0};
+      std::chrono::steady_clock::time_point ping_sent_time;
+      std::string ping_token;
+      std::mutex ping_mutex;
+
+      /// Records the time of the most recent inbound frame (used for idle/heartbeat decisions).
+      void update_activity() noexcept {
+        last_activity_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+      }
 
       void close() noexcept {
         error_code ec;
@@ -320,7 +352,24 @@ namespace SimpleWeb {
         // fin_rsv_opcode=136: message close
         send(send_stream, callback, 136);
       }
+
+      /// Sends a WebSocket ping with the given payload and marks the connection as awaiting a pong (phase 1).
+      void send_ping(const std::string &payload = std::string()) {
+        {
+          std::unique_lock<std::mutex> lock(ping_mutex);
+          ping_token = payload;
+          ping_sent_time = std::chrono::steady_clock::now();
+          awaiting_pong.store(true);
+        }
+        auto ping_stream = std::make_shared<SendStream>();
+        if(!payload.empty())
+          *ping_stream << payload;
+        send(ping_stream, nullptr, 137); // 137 = 0x89 = FIN | ping opcode
+      }
     };
+
+    /// Phase 1 canonical name for a session. `Connection` is kept as a compatibility alias.
+    using WebSocketConnection = Connection;
 
     class Endpoint {
       friend class SocketServerBase<socket_type>;
@@ -368,9 +417,139 @@ namespace SimpleWeb {
       std::string address;
       /// Set to false to avoid binding the socket to an address that is already in use. Defaults to true.
       bool reuse_address = true;
+      /// Heartbeat: seconds of inactivity before the server sends an automatic ping. 0 = disabled (default).
+      long heartbeat_interval = 0;
+      /// Heartbeat: seconds to await a matching pong before counting a missed beat. 0 = disabled (default).
+      long pong_timeout = 0;
+      /// Heartbeat: number of consecutive missed pongs before a connection is considered dead. Defaults to 1.
+      std::size_t max_missed_pongs = 1;
+      /// Graceful shutdown: maximum seconds to wait for connections to drain before forcing close. Defaults to 5.
+      long drain_timeout = 5;
     };
     /// Set before calling start().
     Config config;
+
+    /// Centralized session registry: heartbeat (ping/pong), idle reclamation, and graceful shutdown.
+    /// All behavior is inert unless heartbeat_interval or timeout_idle is configured.
+    class SessionManager {
+      friend class SocketServerBase<socket_type>;
+
+      SocketServerBase<socket_type> *server;
+      mutable std::unordered_set<std::shared_ptr<Connection>> connections;
+      mutable std::mutex connections_mutex;
+      std::unique_ptr<asio::steady_timer> sweep_timer;
+      std::mutex sweep_mutex;
+      std::atomic<bool> running{false};
+      std::atomic<unsigned long long> ping_counter{0};
+
+      SessionManager(SocketServerBase<socket_type> *server) noexcept : server(server) {}
+
+      void register_connection(const std::shared_ptr<Connection> &connection) const {
+        std::unique_lock<std::mutex> lock(connections_mutex);
+        connections.insert(connection);
+      }
+      void unregister_connection(const std::shared_ptr<Connection> &connection) const {
+        std::unique_lock<std::mutex> lock(connections_mutex);
+        connections.erase(connection);
+      }
+
+      bool sweep_enabled() const noexcept {
+        return server->config.heartbeat_interval > 0 || server->config.timeout_idle > 0;
+      }
+
+      long sweep_period_seconds() const noexcept {
+        long p = 0;
+        auto consider = [&p](long v) {
+          if(v > 0 && (p == 0 || v < p))
+            p = v;
+        };
+        consider(server->config.heartbeat_interval);
+        consider(server->config.timeout_idle);
+        consider(server->config.pong_timeout);
+        return p < 1 ? 1 : p;
+      }
+
+      void start() {
+        if(!sweep_enabled())
+          return;
+        bool expected = false;
+        if(running.compare_exchange_strong(expected, true))
+          arm();
+      }
+
+      void arm() {
+        std::unique_lock<std::mutex> lock(sweep_mutex);
+        sweep_timer = std::unique_ptr<asio::steady_timer>(new asio::steady_timer(*server->io_service));
+        sweep_timer->expires_from_now(std::chrono::seconds(sweep_period_seconds()));
+        auto server_ptr = server;
+        sweep_timer->async_wait([server_ptr](const error_code &ec) {
+          if(ec)
+            return;
+          auto lock = server_ptr->handler_runner->continue_lock();
+          if(!lock)
+            return;
+          server_ptr->sessions.sweep();
+        });
+      }
+
+      void sweep() {
+        std::vector<std::shared_ptr<Connection>> snapshot;
+        {
+          std::unique_lock<std::mutex> lock(connections_mutex);
+          snapshot.assign(connections.begin(), connections.end());
+        }
+        auto now = std::chrono::steady_clock::now();
+        for(auto &connection : snapshot) {
+          // Idle reclamation: peer presumed alive, initiate a normal close handshake.
+          if(server->config.timeout_idle > 0 && connection->idle_seconds() >= server->config.timeout_idle) {
+            connection->send_close(1000, "idle timeout");
+            continue;
+          }
+          if(server->config.heartbeat_interval <= 0)
+            continue;
+          // Outstanding ping: check the pong deadline.
+          if(connection->awaiting_pong.load()) {
+            std::chrono::steady_clock::time_point sent;
+            {
+              std::unique_lock<std::mutex> plock(connection->ping_mutex);
+              sent = connection->ping_sent_time;
+            }
+            long waited = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(now - sent).count());
+            long deadline = server->config.pong_timeout > 0 ? server->config.pong_timeout : server->config.heartbeat_interval;
+            if(waited >= deadline) {
+              auto missed = connection->unanswered_pings.fetch_add(1) + 1;
+              connection->awaiting_pong.store(false);
+              if(missed >= server->config.max_missed_pongs) {
+                // Peer presumed dead: best-effort close then force teardown so the read path reclaims it.
+                connection->send_close(1001, "ping timeout");
+                connection->close();
+                continue;
+              }
+            }
+          }
+          // Idle long enough with no ping in flight: send a heartbeat ping.
+          if(!connection->awaiting_pong.load() && connection->idle_seconds() >= server->config.heartbeat_interval)
+            connection->send_ping(std::to_string(ping_counter.fetch_add(1)));
+        }
+        if(running.load())
+          arm();
+      }
+
+      void stop() noexcept {
+        running.store(false);
+        std::unique_lock<std::mutex> lock(sweep_mutex);
+        if(sweep_timer) {
+          error_code ec;
+          sweep_timer->cancel(ec);
+        }
+      }
+
+      /// Drops all registered connections from the registry (does not close sockets).
+      void clear() noexcept {
+        std::unique_lock<std::mutex> lock(connections_mutex);
+        connections.clear();
+      }
+    };
 
   private:
     class regex_orderable : public regex::regex {
@@ -421,6 +600,9 @@ namespace SimpleWeb {
       acceptor->listen();
       accept();
 
+      // Arm the centralized heartbeat/idle sweep (inert unless configured in Config).
+      sessions.start();
+
       if(internal_io_service) {
         if(io_service->stopped())
           io_service->reset();
@@ -455,12 +637,16 @@ namespace SimpleWeb {
         error_code ec;
         acceptor->close(ec);
 
+        // Cancel the heartbeat/idle sweep before tearing down connections.
+        sessions.stop();
+
         for(auto &pair : endpoint) {
           std::unique_lock<std::mutex> lock(pair.second.connections_mutex);
           for(auto &connection : pair.second.connections)
             connection->close();
           pair.second.connections.clear();
         }
+        sessions.clear();
 
         if(internal_io_service)
           io_service->stop();
@@ -473,6 +659,42 @@ namespace SimpleWeb {
         error_code ec;
         acceptor->close(ec);
       }
+    }
+
+    /// Gracefully stop the server: stop accepting, send a WebSocket close handshake to every
+    /// connection, then wait up to drain_timeout seconds for them to close before forcing the rest.
+    /// Unlike stop(), this performs the RFC 6455 close handshake instead of an abrupt socket teardown.
+    /// drain_timeout < 0 uses config.drain_timeout. Call from a thread other than the one running
+    /// the io_service (the io_service must keep running so peers' close echoes are processed).
+    void stop_gracefully(int status = 1001, const std::string &reason = "going away", long drain_timeout = -1) {
+      if(drain_timeout < 0)
+        drain_timeout = config.drain_timeout;
+
+      // 1) Stop accepting new connections and halt the heartbeat sweep.
+      stop_accept();
+      sessions.stop();
+
+      // 2) Initiate the close handshake on every live connection.
+      for(auto &connection : get_connections())
+        connection->send_close(status, reason);
+
+      // 3) Wait for connections to drain (peers echo close -> connection_close unregisters them),
+      //    polling without holding any lock, up to drain_timeout.
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(drain_timeout);
+      while(!get_connections().empty() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+      // 4) Force-close anything that did not drain in time and release the registry.
+      for(auto &pair : endpoint) {
+        std::unique_lock<std::mutex> lock(pair.second.connections_mutex);
+        for(auto &connection : pair.second.connections)
+          connection->close();
+        pair.second.connections.clear();
+      }
+      sessions.clear();
+
+      if(internal_io_service)
+        io_service->stop();
     }
 
     virtual ~SocketServerBase() noexcept {}
@@ -520,6 +742,9 @@ namespace SimpleWeb {
     std::vector<std::thread> threads;
 
     std::shared_ptr<ScopeRunner> handler_runner;
+
+    /// Phase 1: centralized session/heartbeat manager. Inert unless heartbeat/idle is configured.
+    SessionManager sessions{this};
 
     SocketServerBase(unsigned short port) noexcept : config(port), handler_runner(new ScopeRunner()) {}
 
@@ -689,6 +914,9 @@ namespace SimpleWeb {
           for(std::size_t c = 0; c < length; c++)
             ostream.put(istream.get() ^ mask[c % 4]);
 
+          // Any inbound frame counts as liveness activity (phase 1)
+          connection->update_activity();
+
           // If connection close
           if((fin_rsv_opcode & 0x0f) == 8) {
             connection->cancel_timeout();
@@ -725,6 +953,16 @@ namespace SimpleWeb {
             connection->cancel_timeout();
             connection->set_timeout();
 
+            // Correlate with an outstanding heartbeat ping (phase 1). Any inbound pong proves the peer
+            // is alive, so we clear on any pong rather than matching ping_token: RFC 6455 says a compliant
+            // peer echoes the ping payload, but this library's own auto-pong replies with an empty payload,
+            // so requiring a token match would misfire and kill otherwise-live connections.
+            if(connection->awaiting_pong.load()) {
+              std::unique_lock<std::mutex> lock(connection->ping_mutex);
+              connection->awaiting_pong.store(false);
+              connection->unanswered_pings.store(0);
+            }
+
             if(endpoint.on_pong)
               endpoint.on_pong(connection);
 
@@ -758,10 +996,16 @@ namespace SimpleWeb {
       connection->cancel_timeout();
       connection->set_timeout();
 
+      // Seed the liveness clock at open so a connection that opens and stays silent is still
+      // eligible for heartbeat pings (idle_seconds() reports 0 until the first activity stamp).
+      connection->update_activity();
+
       {
         std::unique_lock<std::mutex> lock(endpoint.connections_mutex);
         endpoint.connections.insert(connection);
       }
+      // Mirror into the centralized registry that drives heartbeat/idle sweeps.
+      sessions.register_connection(connection);
 
       if(endpoint.on_open)
         endpoint.on_open(connection);
@@ -775,6 +1019,7 @@ namespace SimpleWeb {
         std::unique_lock<std::mutex> lock(endpoint.connections_mutex);
         endpoint.connections.erase(connection);
       }
+      sessions.unregister_connection(connection);
 
       if(endpoint.on_close)
         endpoint.on_close(connection, status, reason);
@@ -788,6 +1033,7 @@ namespace SimpleWeb {
         std::unique_lock<std::mutex> lock(endpoint.connections_mutex);
         endpoint.connections.erase(connection);
       }
+      sessions.unregister_connection(connection);
 
       if(endpoint.on_error)
         endpoint.on_error(connection, ec);

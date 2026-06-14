@@ -13,3 +13,7 @@ add_test(crypto_test crypto_test)
 add_executable(io_test io_test.cpp)
 target_link_libraries(io_test simple-websocket-server)
 add_test(io_test io_test)
+
+add_executable(heartbeat_test heartbeat_test.cpp)
+target_link_libraries(heartbeat_test simple-websocket-server)
+add_test(heartbeat_test heartbeat_test)
