@@ -1,74 +1,108 @@
-cmake_minimum_required (VERSION 3.0)
+cmake_minimum_required(VERSION 3.5)
 
-project (Simple-WebSocket-Server)
+project(Simple-WebSocket-Server LANGUAGES CXX)
 
-option(USE_STANDALONE_ASIO "set ON to use standalone Asio instead of Boost.Asio" OFF)
-option(BUILD_TESTING "set ON to build library tests" OFF)
+set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT MSVC)
-    add_compile_options(-std=c++11 -Wall -Wextra -Wsign-conversion)
+  add_compile_options(-Wall -Wextra -Wsign-conversion)
 else()
-    add_compile_options(/W1)
+  add_compile_options(/W1)
 endif()
 
-add_library(simple-websocket-server INTERFACE)
+# ── Options ──────────────────────────────────────────────────────────────────
+option(USE_STANDALONE_ASIO "Use standalone Asio instead of Boost.Asio" OFF)
+option(BUILD_SHARED_LIBS "Build shared library instead of static" OFF)
+option(ENABLE_COMPRESSION "Enable permessage-deflate compression support" OFF)
+option(BUILD_EXAMPLES "Build example programs" ON)
+option(BUILD_TESTING "Build tests" ON)
 
-target_include_directories(simple-websocket-server INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+# ── Library sources ──────────────────────────────────────────────────────────
+file(GLOB_RECURSE LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 
+# If no sources yet (initial skeleton), create a placeholder
+if(NOT LIB_SOURCES)
+  file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/src/placeholder.cpp" "// placeholder\n")
+  set(LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/placeholder.cpp")
+endif()
+
+add_library(simple_websocket ${LIB_SOURCES})
+
+target_include_directories(simple_websocket
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+# ── Threading ────────────────────────────────────────────────────────────────
 find_package(Threads REQUIRED)
-target_link_libraries(simple-websocket-server INTERFACE ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(simple_websocket PUBLIC Threads::Threads)
 
-# TODO 2020 when Debian Jessie LTS ends:
-# Remove Boost system, thread, regex components; use Boost::<component> aliases; remove Boost target_include_directories
+# ── Asio ─────────────────────────────────────────────────────────────────────
 if(USE_STANDALONE_ASIO)
-    target_compile_definitions(simple-websocket-server INTERFACE USE_STANDALONE_ASIO)
-    include(CheckIncludeFileCXX)
-    CHECK_INCLUDE_FILE_CXX(asio.hpp HAVE_ASIO)
-    if(NOT HAVE_ASIO)
-        message(FATAL_ERROR "Standalone Asio not found")
-    endif()
+  target_compile_definitions(simple_websocket PUBLIC USE_STANDALONE_ASIO)
+  include(CheckIncludeFileCXX)
+  check_include_file_cxx(asio.hpp HAVE_ASIO)
+  if(NOT HAVE_ASIO)
+    message(FATAL_ERROR "Standalone Asio not found")
+  endif()
 else()
-    find_package(Boost 1.54.0 COMPONENTS system thread coroutine context REQUIRED)
-    target_link_libraries(simple-websocket-server INTERFACE ${Boost_LIBRARIES})
-    target_include_directories(simple-websocket-server INTERFACE ${Boost_INCLUDE_DIR})
-    if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 4.9)
-        target_compile_definitions(simple-websocket-server INTERFACE USE_BOOST_REGEX)
-        find_package(Boost 1.54.0 COMPONENTS regex REQUIRED)
-        target_link_libraries(simple-websocket-server INTERFACE ${Boost_LIBRARIES})
-        target_include_directories(simple-websocket-server INTERFACE ${Boost_INCLUDE_DIR})
-    endif()
-endif()
-if(WIN32)
-    target_link_libraries(simple-websocket-server INTERFACE ws2_32 wsock32)
+  find_package(Boost 1.54.0 COMPONENTS system thread REQUIRED)
+  target_link_libraries(simple_websocket PUBLIC Boost::system Boost::thread)
+  if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 4.9)
+    target_compile_definitions(simple_websocket PUBLIC USE_BOOST_REGEX)
+    find_package(Boost 1.54.0 COMPONENTS regex REQUIRED)
+    target_link_libraries(simple_websocket PUBLIC Boost::regex)
+  endif()
 endif()
 
+# ── Windows sockets ──────────────────────────────────────────────────────────
+if(WIN32)
+  target_link_libraries(simple_websocket PUBLIC ws2_32 wsock32)
+endif()
+
+# ── OpenSSL ──────────────────────────────────────────────────────────────────
 if(APPLE)
-    set(OPENSSL_ROOT_DIR "/usr/local/opt/openssl")
+  set(OPENSSL_ROOT_DIR "/usr/local/opt/openssl")
 endif()
 find_package(OpenSSL REQUIRED)
-target_link_libraries(simple-websocket-server INTERFACE ${OPENSSL_LIBRARIES})
-target_include_directories(simple-websocket-server INTERFACE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(simple_websocket PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 
-# If Simple-WebSocket-Server is not a sub-project:
-if("${CMAKE_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_executable(ws_examples ws_examples.cpp)
-    target_link_libraries(ws_examples simple-websocket-server)
-    find_package(Boost 1.54.0 COMPONENTS system thread filesystem REQUIRED)
-    target_link_libraries(ws_examples ${Boost_LIBRARIES})
-    target_include_directories(ws_examples PRIVATE ${Boost_INCLUDE_DIR})
-    if(OPENSSL_FOUND)
-        add_executable(wss_examples wss_examples.cpp)
-        target_link_libraries(wss_examples simple-websocket-server)
-        target_link_libraries(wss_examples ${Boost_LIBRARIES})
-        target_include_directories(wss_examples PRIVATE ${Boost_INCLUDE_DIR})
-    endif()
-    
-    set(BUILD_TESTING ON)
-    
-    install(FILES server_ws.hpp client_ws.hpp server_wss.hpp client_wss.hpp crypto.hpp utility.hpp status_code.hpp DESTINATION include/simple-websocket-server)
+# ── Compression (optional) ───────────────────────────────────────────────────
+if(ENABLE_COMPRESSION)
+  find_package(ZLIB REQUIRED)
+  target_compile_definitions(simple_websocket PUBLIC SWPP_ENABLE_COMPRESSION)
+  target_link_libraries(simple_websocket PUBLIC ZLIB::ZLIB)
 endif()
 
+# ── Examples ─────────────────────────────────────────────────────────────────
+if(BUILD_EXAMPLES AND "${CMAKE_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/ws_examples.cpp")
+    add_executable(ws_examples examples/ws_examples.cpp)
+    target_link_libraries(ws_examples PRIVATE simple_websocket)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/wss_examples.cpp" AND OPENSSL_FOUND)
+    add_executable(wss_examples examples/wss_examples.cpp)
+    target_link_libraries(wss_examples PRIVATE simple_websocket)
+  endif()
+endif()
+
+# ── Tests ────────────────────────────────────────────────────────────────────
 if(BUILD_TESTING)
-    enable_testing()
+  enable_testing()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)
+  endif()
 endif()
+
+# ── Install ──────────────────────────────────────────────────────────────────
+install(TARGETS simple_websocket
+  EXPORT simple_websocket-targets
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+install(DIRECTORY include/simple_websocket DESTINATION include)

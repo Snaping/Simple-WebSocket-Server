@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cd /d)",
+      "Bash(mkdir -p \"C:\\\\Users\\\\HUAWEI\\\\.claude\\\\plans\")",
+      "Bash(python3:*)",
+      "Bash(cmake -B build -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF)",
+      "Bash(cmake -B build -DUSE_STANDALONE_ASIO=ON -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF)",
+      "Bash(where choco:*)",
+      "Bash(where vcpkg:*)",
+      "Bash(where conan:*)",
+      "Bash(dir /s /b \"D:\\\\setup\\\\*boost*\")",
+      "Bash(dir /s /b \"D:\\\\*asio*\")"
+    ]
+  }
+}
